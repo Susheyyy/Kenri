@@ -312,10 +312,7 @@ export class KenriLocalClient {
       throw new TypeError('asOf must be a non-empty ISO date string.');
     }
 
-    const wasmOpts =
-      options.includeHints !== undefined
-        ? JSON.stringify({ include_hints: Boolean(options.includeHints) })
-        : undefined;
+    const wasmOpts = localOptions(options);
     const jurisdiction = typeof options.jurisdiction === 'string' ? options.jurisdiction : '';
 
     let screener = this._screener;
@@ -342,11 +339,7 @@ export class KenriLocalClient {
               wasmOpts,
             )
           : screener(JSON.stringify(rulepacks), jurisdiction, JSON.stringify(inputs), asOf);
-      const parsed = JSON.parse(raw);
-      if (parsed && !Array.isArray(parsed) && typeof parsed === 'object' && 'error' in parsed && parsed.error) {
-        throw new KenriWasmError(String(parsed.error));
-      }
-      return { data: parsed };
+      return { data: parseWasmResult(raw) };
     }
 
     const normalizedJurisdiction = jurisdiction.trim().toUpperCase();
@@ -362,11 +355,7 @@ export class KenriLocalClient {
         wasmOpts !== undefined
           ? evaluator(JSON.stringify(rulepack), inputsJson, asOf, wasmOpts)
           : evaluator(JSON.stringify(rulepack), inputsJson, asOf);
-      const decision = JSON.parse(raw);
-      if (decision && typeof decision === 'object' && 'error' in decision && decision.error) {
-        throw new KenriWasmError(String(decision.error));
-      }
-      return decision;
+      return parseWasmResult(raw);
     });
     return { data };
   }
