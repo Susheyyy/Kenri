@@ -15,10 +15,14 @@ const requestIDHeader = "X-Request-Id"
 
 var validRequestID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
-func requestID(r *http.Request) string {
+func callerRequestID(r *http.Request) string {
 	if ids := r.Header.Values(requestIDHeader); len(ids) == 1 && validRequestID.MatchString(ids[0]) {
 		return ids[0]
 	}
+	return ""
+}
+
+func newWorkerRequestID() string {
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		return "unavailable"
@@ -26,9 +30,13 @@ func requestID(r *http.Request) string {
 	return hex.EncodeToString(id[:])
 }
 
-// accessLogLine includes only allowlisted fields and the sanitized request ID.
-func accessLogLine(method, route string, status int, latency time.Duration, id string) string {
-	return fmt.Sprintf("method=%s route=%s status=%d latency_ms=%d request_id=%s", method, route, status, latency.Milliseconds(), id)
+// Caller IDs are untrusted even when well formed and may repeat across requests.
+func accessLogLine(method, route string, status int, latency time.Duration, workerID, callerID string) string {
+	line := fmt.Sprintf("method=%s route=%s status=%d latency_ms=%d request_id=%s", method, route, status, latency.Milliseconds(), workerID)
+	if callerID != "" {
+		line += " untrusted_request_id=" + callerID
+	}
+	return line
 }
 
 // logRoute maps a request to a fixed route label so unknown paths (which may
@@ -60,8 +68,12 @@ func withRecoveryAndAccessLog(next http.Handler, metrics *WorkerMetrics, logWrit
 	var logMu sync.Mutex
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		id := requestID(r)
-		w.Header().Set(requestIDHeader, id)
+		workerID, callerID := newWorkerRequestID(), callerRequestID(r)
+		if callerID != "" {
+			w.Header().Set(requestIDHeader, callerID)
+		} else {
+			w.Header().Set(requestIDHeader, workerID)
+		}
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 
 		defer func() {
@@ -72,7 +84,7 @@ func withRecoveryAndAccessLog(next http.Handler, metrics *WorkerMetrics, logWrit
 			if logWriter == nil {
 				return
 			}
-			line := accessLogLine(logMethod(r), logRoute(r), status, time.Since(start), id)
+			line := accessLogLine(logMethod(r), logRoute(r), status, time.Since(start), workerID, callerID)
 			logMu.Lock()
 			defer logMu.Unlock()
 			_, _ = fmt.Fprintln(logWriter, line)

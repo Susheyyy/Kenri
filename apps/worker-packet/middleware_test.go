@@ -167,7 +167,11 @@ func TestMetricsExposePanicsCounter(t *testing.T) {
 }
 
 func TestServerAuthToken(t *testing.T) {
-	for _, token := range []string{"", "x", " " + strings.Repeat("a", 31) + " ", strings.Repeat("a", 32), strings.Repeat("\u00e9", 16)} {
+	for _, token := range []string{
+		"", "x", " " + strings.Repeat("a", 31) + " ",
+		strings.Repeat("a", 32), " " + strings.Repeat("a", 32) + " ",
+		strings.Repeat("\u00e9", 16),
+	} {
 		t.Setenv(authEnvVar, token)
 		got, err := serverAuthToken()
 		want := strings.TrimSpace(token)
@@ -212,8 +216,13 @@ func TestWorkerRequestID(t *testing.T) {
 			} else if len(id) != 32 || !validRequestID.MatchString(id) {
 				t.Fatalf("expected generated ID, got %q", id)
 			}
-			if !strings.HasSuffix(logs.String(), " request_id="+id+"\n") || strings.Count(logs.String(), "\n") != 1 {
+			_, fields, ok := strings.Cut(logs.String(), " request_id=")
+			workerID, callerID, supplied := strings.Cut(strings.TrimSuffix(fields, "\n"), " untrusted_request_id=")
+			if !ok || len(workerID) != 32 || !validRequestID.MatchString(workerID) || strings.Count(logs.String(), "\n") != 1 {
 				t.Fatalf("unexpected log %q", logs.String())
+			}
+			if supplied != tc.echo || (supplied && callerID != id) || (!supplied && workerID != id) {
+				t.Fatalf("incorrect request ID attribution for %q in %q", id, logs.String())
 			}
 		})
 	}
