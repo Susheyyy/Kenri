@@ -475,3 +475,94 @@ test('KenriLocalClient isolates custom engines from global kenriScreen and initi
     else globalThis.kenriScreenExplicit = prevScreenExplicit;
   }
 });
+
+test('Retry-After handles HTTP dates, bounds, numeric seconds and invalid headers', async (t) => {
+  t.mock.method(Date, 'now', () => Date.UTC(2026, 0, 1, 0, 0, 0, 250));
+  const delays = [];
+  t.mock.method(globalThis, 'setTimeout', (callback, ms) => {
+    delays.push(ms);
+    queueMicrotask(callback);
+  });
+  for (const [header, expected] of [
+    ['Thu, 01 Jan 2026 00:00:03 GMT', 2750],
+    ['Thursday, 01-Jan-26 00:00:03 GMT', 2750],
+    ['Thu Jan  1 00:00:03 2026', 2750],
+    ['Wed, 31 Dec 2025 23:59:59 GMT', 0],
+    ['Thu, 01 Jan 2026 00:01:00 GMT', 10000],
+    ['1.5', 1500],
+    ['-1', 123],
+    ['invalid', 123],
+    ['', 123],
+  ]) {
+    let attempts = 0;
+    const client = new KenriClient('https://example.test', async () => {
+      if (++attempts === 1) return { status: 503, headers: new Headers({ 'Retry-After': header }) };
+      return { ok: true, status: 200, json: async () => ({ data: [] }) };
+    }, { timeoutMs: 0, retryBaseDelayMs: 123 });
+    await client.listSchemes();
+    assert.deepEqual(delays.splice(0), [expected], header);
+  }
+});
+
+test('local evaluation and both screening paths forward provenance with optional hints', async () => {
+  const provenances = { income: 'verified' };
+  const calls = [];
+  const evaluator = (...args) => { calls.push(args); return '{}'; };
+  const screener = (...args) => { calls.push(args); return '[]'; };
+  const client = new KenriLocalClient({ evaluator, screener });
+  const date = '2026-01-01';
+  await client.evaluate({}, {}, date, { provenances });
+  await client.screen([{}], {}, date, { provenances, includeHints: false });
+  await new KenriLocalClient({ evaluator }).screen([{}, {}], {}, date, { provenances, includeHints: true });
+  await client.evaluate({}, {}, date);
+  await client.screen([{}], {}, date);
+  assert.deepEqual(JSON.parse(calls[0][3]), { provenances });
+  assert.deepEqual(JSON.parse(calls[1][4]), { provenances, include_hints: false });
+  for (const call of calls.slice(2, 4)) {
+    assert.deepEqual(JSON.parse(call[3]), { provenances, include_hints: true });
+  }
+  assert.equal(calls[4].length, 3);
+  assert.equal(calls[5].length, 4);
+});
+
+test('simulate loads the default WASM engine locally and echoes the simulation result', async (t) => {
+  const fetchMock = t.mock.method(globalThis, 'fetch', () => assert.fail('unexpected network call'));
+  const from = '2026-01-01';
+  const to = '2026-01-31';
+  const result = { from, to, step: '1w', points: [{ as_of: from, outcome: 'eligible' }] };
+  const simulator = t.mock.fn(() => JSON.stringify(result));
+  for (const [key, value] of Object.entries({ kenriEvaluate: () => '{}', kenriSimulate: simulator })) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, key, previous);
+      else delete globalThis[key];
+    });
+    globalThis[key] = value;
+  }
+  const client = new KenriLocalClient();
+  const rp = { id: 'demo' };
+  const inputs = { income: 42 };
+  assert.deepEqual(await client.simulate(rp, inputs, from, to, '1w'), { data: result });
+  assert.deepEqual(simulator.mock.calls[0].arguments, [JSON.stringify(rp), JSON.stringify(inputs), from, to, '1w']);
+  const custom = new KenriLocalClient({ evaluator: () => '{}' });
+  await assert.rejects(custom.simulate(rp, inputs, from, to), KenriWasmError);
+  assert.equal(simulator.mock.callCount(), 1);
+  assert.equal(fetchMock.mock.callCount(), 0);
+});
+
+test('simulate validates arguments, defaults to the engine step and surfaces WASM errors', async () => {
+  const simulator = (...args) => {
+    assert.equal(args[4], '');
+    return JSON.stringify({ error: 'invalid range' });
+  };
+  const client = new KenriLocalClient({ simulator });
+  const date = '2026-01-01';
+  await assert.rejects(client.simulate(null, {}, date, date), TypeError);
+  await assert.rejects(client.simulate({}, [], date, date), TypeError);
+  await assert.rejects(client.simulate({}, {}, '', date), TypeError);
+  await assert.rejects(client.simulate({}, {}, date, null), TypeError);
+  await assert.rejects(client.simulate({}, {}, date, date, 1), TypeError);
+  await assert.rejects(client.simulate({}, {}, '2026-01-02', date), {
+    name: 'KenriWasmError', message: 'invalid range',
+  });
+});
