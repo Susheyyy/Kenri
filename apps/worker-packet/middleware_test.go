@@ -56,7 +56,7 @@ func TestRecoveryReturnsJSON500WithoutPanicDetails(t *testing.T) {
 			if tc.status != 0 {
 				class = "2xx"
 			}
-			if !strings.Contains(metrics.Render(), `kenri_worker_requests_by_status_total{status_class="`+class+`"} 1`) {
+			if !strings.Contains(metrics.Render(), `kenri_worker_requests_by_status_total{status_class="`+class+`"} 1`+"\n") {
 				t.Errorf("expected recovered response in %s", class)
 			}
 			if got := metrics.Panics.Load(); got != 1 {
