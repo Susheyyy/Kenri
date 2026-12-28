@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -235,13 +236,104 @@ func CheckLiveProgram(
 	return finding
 }
 
+// LiveProgramCheckOptions configures the bounded worker pool and per-host
+// politeness delay used when fetching upstream source digests for live
+// programs.
+type LiveProgramCheckOptions struct {
+	Workers      int
+	PerHostDelay time.Duration
+}
+
+const (
+	// DefaultLiveProgramWorkers is the default worker pool size for
+	// CheckLivePrograms when callers do not pass explicit options.
+	DefaultLiveProgramWorkers = 4
+	// DefaultLiveProgramPerHostDelay is the default minimum spacing between
+	// requests to the same host for CheckLivePrograms.
+	DefaultLiveProgramPerHostDelay = 250 * time.Millisecond
+)
+
+type prefetchedResult struct {
+	digest string
+	err    error
+}
+
+type recordingDigestFetcher struct {
+	inner   DigestFetcher
+	mu      sync.Mutex
+	results map[string]prefetchedResult
+}
+
+func (r *recordingDigestFetcher) CheckRobots(ctx context.Context, rawURL string) (bool, error) {
+	rp, ok := r.inner.(robotsPreflighter)
+	if !ok {
+		return true, nil
+	}
+	allowed, err := rp.CheckRobots(ctx, rawURL)
+	if err != nil {
+		r.mu.Lock()
+		r.results[strings.TrimSpace(rawURL)] = prefetchedResult{err: fmt.Errorf("robots check failed: %w", err)}
+		r.mu.Unlock()
+		return false, err
+	}
+	if !allowed {
+		r.mu.Lock()
+		r.results[strings.TrimSpace(rawURL)] = prefetchedResult{err: fmt.Errorf("disallowed by robots.txt")}
+		r.mu.Unlock()
+		return false, nil
+	}
+	return true, nil
+}
+
+func (r *recordingDigestFetcher) FetchDigest(ctx context.Context, rawURL string) (string, error) {
+	digest, err := r.inner.FetchDigest(ctx, rawURL)
+	r.mu.Lock()
+	r.results[strings.TrimSpace(rawURL)] = prefetchedResult{digest: digest, err: err}
+	r.mu.Unlock()
+	return digest, err
+}
+
+type prefetchedDigestFetcher struct {
+	results  map[string]prefetchedResult
+	fallback DigestFetcher
+}
+
+func (p prefetchedDigestFetcher) FetchDigest(ctx context.Context, rawURL string) (string, error) {
+	key := strings.TrimSpace(rawURL)
+	if res, ok := p.results[key]; ok {
+		return res.digest, res.err
+	}
+	if p.fallback == nil {
+		return "", fmt.Errorf("missing prefetched digest for %s", rawURL)
+	}
+	return p.fallback.FetchDigest(ctx, rawURL)
+}
+
 // CheckLivePrograms runs freshness and source-diff checks across all provided
-// live programs and returns an aggregated MonitorReport.
+// live programs using the default bounded worker pool and per-host delay,
+// returning an aggregated MonitorReport in deterministic input order.
 func CheckLivePrograms(
 	ctx context.Context,
 	programs []LiveProgram,
 	now time.Time,
 	fetcher DigestFetcher,
+) MonitorReport {
+	return CheckLiveProgramsWithOptions(ctx, programs, now, fetcher, LiveProgramCheckOptions{
+		Workers:      DefaultLiveProgramWorkers,
+		PerHostDelay: DefaultLiveProgramPerHostDelay,
+	})
+}
+
+// CheckLiveProgramsWithOptions runs freshness and source-diff checks across all
+// provided live programs using CheckURLs's bounded worker pool and per-host
+// delay scheduler when fetcher != nil, while preserving deterministic input
+// ordering in the returned MonitorReport.
+func CheckLiveProgramsWithOptions(
+	ctx context.Context,
+	programs []LiveProgram,
+	now time.Time,
+	fetcher DigestFetcher,
+	opts LiveProgramCheckOptions,
 ) MonitorReport {
 	report := MonitorReport{
 		EvaluatedAt: now.UTC().Format(time.DateOnly),
@@ -249,8 +341,51 @@ func CheckLivePrograms(
 		Findings:    make([]ProgramFinding, 0, len(programs)),
 	}
 
+	effectiveFetcher := fetcher
+	if fetcher != nil && len(programs) > 0 {
+		sourceURLs := make([]string, 0, len(programs))
+		for _, p := range programs {
+			meta, _ := p.parseRulepackMeta()
+			for _, src := range resolveSourcesWithMeta(p.Source, p.SnapshotHash, meta) {
+				trimmed := strings.TrimSpace(src.URL)
+				if trimmed == "" {
+					continue
+				}
+				if src.SnapshotSHA256 != "" && !validDigest(src.SnapshotSHA256) {
+					continue
+				}
+				sourceURLs = append(sourceURLs, trimmed)
+			}
+		}
+
+		if len(sourceURLs) > 0 {
+			workers := opts.Workers
+			if workers < 1 {
+				workers = 1
+			}
+			recorder := &recordingDigestFetcher{
+				inner:   fetcher,
+				results: make(map[string]prefetchedResult, len(sourceURLs)),
+			}
+			observations := CheckURLs(ctx, recorder, sourceURLs, workers, opts.PerHostDelay)
+			// Also record any context-cancellation errors returned before FetchDigest ran.
+			recorder.mu.Lock()
+			for _, obs := range observations {
+				if _, exists := recorder.results[obs.URL]; !exists && obs.Status != "ok" {
+					recorder.results[obs.URL] = prefetchedResult{err: fmt.Errorf("%s", obs.Status)}
+				}
+			}
+			results := recorder.results
+			recorder.mu.Unlock()
+			effectiveFetcher = prefetchedDigestFetcher{
+				results:  results,
+				fallback: fetcher,
+			}
+		}
+	}
+
 	for _, p := range programs {
-		finding := CheckLiveProgram(ctx, p, now, fetcher)
+		finding := CheckLiveProgram(ctx, p, now, effectiveFetcher)
 		report.Findings = append(report.Findings, finding)
 
 		if finding.Flagged() {

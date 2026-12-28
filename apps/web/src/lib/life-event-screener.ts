@@ -30,6 +30,8 @@ export interface LifeEventProfile {
   age: string;
   incomeBand: IncomeBand;
   incomeAmount: string;
+  /** ISO 4217 code for incomeBand and incomeAmount; "" means not stated. */
+  incomeCurrency: string;
   student: TriAnswer;
   senior: TriAnswer;
   lifeEvent: LifeEventId;
@@ -93,11 +95,13 @@ export const EMPTY_PROFILE: LifeEventProfile = {
   age: "",
   incomeBand: "",
   incomeAmount: "",
+  incomeCurrency: "",
   student: "",
   senior: "",
   lifeEvent: "",
 };
 
+/** Whole units of profile.incomeCurrency. Never apply to a scheme in another currency. */
 export const INCOME_BAND_BOUNDS: Record<
   Exclude<IncomeBand, "">,
   { min: number; max: number }
@@ -150,6 +154,10 @@ const LIVE_REVIEW_FALLBACK = "2099-12-31";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizeCurrency(value: unknown): string {
+  return typeof value === "string" ? value.trim().toUpperCase() : "";
 }
 
 export function humanizeIdentifier(value: string): string {
@@ -249,10 +257,9 @@ export function parseExactIncome(profile: LifeEventProfile): number | undefined 
 }
 
 /**
- * Maps the shared in-tab profile onto common rulepack input IDs.
- * Income bands are not converted to a stand-in amount; exact income is used
- * when provided, otherwise money questions stay unanswered unless both band
- * endpoints produce the same outcome.
+ * Maps the currency-neutral part of the in-tab profile onto common rulepack
+ * input IDs. Income is left out because it may only be sent to rulepacks that
+ * declare the same currency; see incomeCurrencyMatches.
  */
 export function profileToSharedAnswers(
   profile: LifeEventProfile,
@@ -261,10 +268,6 @@ export function profileToSharedAnswers(
   const age = parseProfileAge(profile);
   if (age !== undefined) {
     for (const id of AGE_INPUT_IDS) answers[id] = age;
-  }
-  const income = parseExactIncome(profile);
-  if (income !== undefined) {
-    for (const id of INCOME_INPUT_IDS) answers[id] = income;
   }
   if (profile.student === "yes" || profile.student === "no") {
     const enrolled = profile.student === "yes";
@@ -275,27 +278,47 @@ export function profileToSharedAnswers(
 
 export function declaredRulepackInputs(
   rulepack: Record<string, unknown>,
-): Array<{ id: string; type: string }> {
+): Array<{ id: string; type: string; currency: string }> {
   if (!Array.isArray(rulepack.inputs)) return [];
-  const inputs: Array<{ id: string; type: string }> = [];
+  const inputs: Array<{ id: string; type: string; currency: string }> = [];
   for (const item of rulepack.inputs) {
     if (!isRecord(item) || typeof item.id !== "string" || !item.id) continue;
     inputs.push({
       id: item.id,
       type: typeof item.type === "string" ? item.type : "",
+      currency: normalizeCurrency(item.currency),
     });
   }
   return inputs;
 }
 
+function declaredIncomeInputs(rulepack: Record<string, unknown>) {
+  return declaredRulepackInputs(rulepack).filter(
+    (input) =>
+      (input.type === "money" || input.type === "int" || !input.type) &&
+      (INCOME_INPUT_IDS as readonly string[]).includes(input.id),
+  );
+}
+
 export function incomeInputIds(rulepack: Record<string, unknown>): string[] {
-  return declaredRulepackInputs(rulepack)
-    .filter(
-      (input) =>
-        (input.type === "money" || input.type === "int" || !input.type) &&
-        (INCOME_INPUT_IDS as readonly string[]).includes(input.id),
-    )
-    .map((input) => input.id);
+  return declaredIncomeInputs(rulepack).map((input) => input.id);
+}
+
+/**
+ * True only when every income input declares the stated currency. An unstated
+ * or undeclared currency never matches, so income stays unknown to the engine.
+ */
+export function incomeCurrencyMatches(
+  rulepack: Record<string, unknown>,
+  incomeCurrency: string,
+): boolean {
+  const currency = normalizeCurrency(incomeCurrency);
+  const inputs = declaredIncomeInputs(rulepack);
+  return (
+    currency !== "" &&
+    inputs.length > 0 &&
+    inputs.every((input) => input.currency === currency)
+  );
 }
 
 export function mapProfileToRulepackInputs(
@@ -303,9 +326,10 @@ export function mapProfileToRulepackInputs(
   rulepack: Record<string, unknown>,
   incomeOverride?: number,
 ): Record<string, boolean | number> {
-  const shared = profileToSharedAnswers(profile);
-  if (incomeOverride !== undefined) {
-    for (const id of INCOME_INPUT_IDS) shared[id] = incomeOverride;
+  let shared = profileToSharedAnswers(profile);
+  const income = incomeOverride ?? parseExactIncome(profile);
+  if (income !== undefined && incomeCurrencyMatches(rulepack, profile.incomeCurrency)) {
+    shared = withIncomeAnswers(shared, income);
   }
   const mapped: Record<string, boolean | number> = {};
   for (const input of declaredRulepackInputs(rulepack)) {
@@ -452,10 +476,17 @@ export function missingInputsFor(
   program: ScreenableProgram,
   decision: WasmDecision,
 ): MissingInput[] {
-  return (decision.missing_inputs ?? []).map((id) => ({
-    id,
-    label: program.questions[id]?.label?.trim() || humanizeIdentifier(id),
-  }));
+  const currencies = new Map(
+    declaredIncomeInputs(program.rulepack).map((input) => [input.id, input.currency]),
+  );
+  return (decision.missing_inputs ?? []).map((id) => {
+    const label = program.questions[id]?.label?.trim() || humanizeIdentifier(id);
+    const currency = currencies.get(id);
+    return {
+      id,
+      label: currency && !label.includes(currency) ? `${label} (${currency})` : label,
+    };
+  });
 }
 
 export function groupScreenedSchemes(items: readonly ScreenedScheme[]): ScreenGroups {
@@ -522,13 +553,39 @@ function withIncomeAnswers(
   return next;
 }
 
-function decisionsByScheme(decisions: WasmDecision[] | null): Map<string, WasmDecision> {
-  const mapped = new Map<string, WasmDecision>();
-  if (!decisions) return mapped;
-  for (const decision of decisions) {
-    if (isWasmDecision(decision)) mapped.set(decision.scheme_id, decision);
+/**
+ * Binds batch decisions to the exact listings that were screened. Listings can
+ * share a rulepack id, so an id that is repeated in the batch or its results is
+ * left unbound for per-program evaluation instead of being guessed.
+ */
+function decisionsByProgram(
+  batch: readonly ScreenableProgram[],
+  decisions: WasmDecision[] | null,
+): Map<ScreenableProgram, WasmDecision> {
+  const programs = uniqueByKey(batch, schemeIdOf);
+  const valid = uniqueByKey(
+    (decisions ?? []).filter(isWasmDecision),
+    (decision) => decision.scheme_id,
+  );
+  const mapped = new Map<ScreenableProgram, WasmDecision>();
+  for (const [schemeId, program] of programs) {
+    const decision = valid.get(schemeId);
+    if (decision) mapped.set(program, decision);
   }
   return mapped;
+}
+
+/** Indexes items by key, leaving out every item whose key is repeated. */
+function uniqueByKey<T>(items: readonly T[], keyOf: (item: T) => string): Map<string, T> {
+  const unique = new Map<string, T>();
+  const seen = new Set<string>();
+  for (const item of items) {
+    const key = keyOf(item);
+    if (seen.has(key)) unique.delete(key);
+    else unique.set(key, item);
+    seen.add(key);
+  }
+  return unique;
 }
 
 function evaluateProgram(
@@ -547,20 +604,16 @@ function evaluateProgram(
   return decision && isWasmDecision(decision) ? decision : null;
 }
 
+/** Only call for programs whose income currency matches the profile. */
 function resolveBandDecision(
   program: ScreenableProgram,
   profile: LifeEventProfile,
   asOf: string,
+  bounds: { min: number; max: number },
   low: WasmDecision | undefined,
   high: WasmDecision | undefined,
   evaluate?: EvaluateFn,
 ): WasmDecision | null {
-  const bounds = profile.incomeBand ? INCOME_BAND_BOUNDS[profile.incomeBand] : undefined;
-  const needsBand = Boolean(bounds) && incomeInputIds(program.rulepack).length > 0;
-  if (!needsBand || !bounds) {
-    return low ?? high ?? evaluateProgram(program, profile, asOf, evaluate);
-  }
-
   const lowDecision = low ?? evaluateProgram(program, profile, asOf, evaluate, bounds.min);
   const highDecision = high ?? evaluateProgram(program, profile, asOf, evaluate, bounds.max);
   if (!lowDecision || !highDecision) return null;
@@ -587,61 +640,61 @@ export function screenProgramsLocally(
 
   const shared = profileToSharedAnswers(profile);
   const exactIncome = parseExactIncome(profile);
-  const useBandEndpoints =
-    exactIncome === undefined &&
-    Boolean(profile.incomeBand) &&
-    active.some((program) => incomeInputIds(program.rulepack).length > 0);
+  const bounds =
+    exactIncome === undefined && profile.incomeBand
+      ? INCOME_BAND_BOUNDS[profile.incomeBand]
+      : undefined;
 
-  const decisions = new Map<string, WasmDecision>();
-  if (!useBandEndpoints) {
-    const screened = decisionsByScheme(
-      screen(
-        active.map((program) => program.rulepack),
-        "",
-        shared,
-        asOf,
-      ),
-    );
-    for (const [schemeId, decision] of screened) decisions.set(schemeId, decision);
-  } else if (profile.incomeBand) {
-    const bounds = INCOME_BAND_BOUNDS[profile.incomeBand];
-    const low = decisionsByScheme(
-      screen(
-        active.map((program) => program.rulepack),
-        "",
-        withIncomeAnswers(shared, bounds.min),
-        asOf,
-      ),
-    );
-    const high = decisionsByScheme(
-      screen(
-        active.map((program) => program.rulepack),
-        "",
-        withIncomeAnswers(shared, bounds.max),
-        asOf,
-      ),
-    );
-    for (const program of active) {
+  // The batch API shares one answer set across rulepacks, so schemes in another
+  // currency are screened separately with income left unanswered.
+  const withIncome: ScreenableProgram[] = [];
+  const withoutIncome: ScreenableProgram[] = [];
+  for (const program of active) {
+    const useIncome =
+      (exactIncome !== undefined || bounds !== undefined) &&
+      incomeCurrencyMatches(program.rulepack, profile.incomeCurrency);
+    (useIncome ? withIncome : withoutIncome).push(program);
+  }
+
+  const screenBatch = (
+    batch: readonly ScreenableProgram[],
+    answers: Record<string, boolean | number>,
+  ): Map<ScreenableProgram, WasmDecision> =>
+    batch.length === 0
+      ? new Map()
+      : decisionsByProgram(
+          batch,
+          screen(batch.map((program) => program.rulepack), "", answers, asOf),
+        );
+
+  const decisions = screenBatch(withoutIncome, shared);
+  if (exactIncome !== undefined) {
+    const screened = screenBatch(withIncome, withIncomeAnswers(shared, exactIncome));
+    for (const [program, decision] of screened) decisions.set(program, decision);
+  } else if (bounds) {
+    const low = screenBatch(withIncome, withIncomeAnswers(shared, bounds.min));
+    const high = screenBatch(withIncome, withIncomeAnswers(shared, bounds.max));
+    for (const program of withIncome) {
       const resolved = resolveBandDecision(
         program,
         profile,
         asOf,
-        low.get(schemeIdOf(program)),
-        high.get(schemeIdOf(program)),
+        bounds,
+        low.get(program),
+        high.get(program),
         evaluate,
       );
-      if (resolved) decisions.set(schemeIdOf(program), resolved);
+      if (resolved) decisions.set(program, resolved);
     }
   }
 
   const errors: ScreeningError[] = [];
   const items: ScreenedScheme[] = [];
   for (const program of active) {
-    let decision = decisions.get(schemeIdOf(program)) ?? null;
-    if (!decision) {
-      decision = useBandEndpoints
-        ? resolveBandDecision(program, profile, asOf, undefined, undefined, evaluate)
-        : evaluateProgram(program, profile, asOf, evaluate);
+    let decision = decisions.get(program) ?? null;
+    // Band programs already tried per-scheme evaluation at both endpoints.
+    if (!decision && !(bounds && withIncome.includes(program))) {
+      decision = evaluateProgram(program, profile, asOf, evaluate);
     }
     if (!decision) {
       errors.push({
@@ -668,4 +721,13 @@ export function regionsFromPrograms(programs: readonly ScreenableProgram[]): str
   return [...new Set(programs.map((program) => program.region).filter(Boolean))].sort(
     (left, right) => left.localeCompare(right),
   );
+}
+
+export function incomeCurrenciesFromPrograms(
+  programs: readonly ScreenableProgram[],
+): string[] {
+  const codes = programs.flatMap((program) =>
+    declaredIncomeInputs(program.rulepack).map((input) => input.currency),
+  );
+  return [...new Set(codes.filter(Boolean))].sort();
 }

@@ -44,7 +44,7 @@ func run(
 	failOnAlerts := fs.Bool("fail-on-alerts", false, "Exit non-zero when stale or changed programs are flagged")
 	failOnAlert := fs.Bool("fail-on-alert", false, "Alias of --fail-on-alerts (CI watchtower mode)")
 	statePath := fs.String("state", "", "JSON state file of baseline digests for diff alerts (URL/rulepack mode)")
-	workers := fs.Int("workers", 4, "Bounded concurrent workers for URL/rulepack checks")
+	workers := fs.Int("workers", 4, "Bounded concurrent workers for source checks")
 	perHostDelay := fs.Duration("per-host-delay", 250*time.Millisecond, "Minimum spacing between requests to the same host")
 
 	if err := fs.Parse(args); err != nil {
@@ -95,7 +95,16 @@ func run(
 		return 1
 	}
 
-	report := monitor.CheckLivePrograms(ctx, programs, now, fetcher)
+	report := monitor.CheckLiveProgramsWithOptions(
+		ctx,
+		programs,
+		now,
+		fetcher,
+		monitor.LiveProgramCheckOptions{
+			Workers:      *workers,
+			PerHostDelay: *perHostDelay,
+		},
+	)
 
 	if *jsonOut {
 		enc := json.NewEncoder(stdout)

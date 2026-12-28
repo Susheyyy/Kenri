@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,7 +17,18 @@ import (
 	"time"
 )
 
-// Metrics tracks payload-free request counts (#65, #303).
+// requestDurationBuckets defines fixed Prometheus histogram upper bounds (seconds).
+var requestDurationBuckets = []float64{
+	0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
+}
+
+type latencyHistogram struct {
+	buckets []uint64
+	count   uint64
+	sum     float64
+}
+
+// Metrics tracks payload-free request counts and latency histograms (#65, #303, #433).
 type Metrics struct {
 	TotalRequests atomic.Int64
 	RateLimited   atomic.Int64
@@ -22,6 +37,7 @@ type Metrics struct {
 	mu             sync.Mutex
 	byRoute        map[string]int64
 	packetOutcomes map[string]int64
+	durations      map[string]*latencyHistogram
 }
 
 func statusClass(status int) string {
@@ -71,6 +87,43 @@ func (m *Metrics) RecordRequest(method, route string, status int) {
 		m.byRoute = make(map[string]int64)
 	}
 	m.byRoute[key]++
+	m.mu.Unlock()
+}
+
+// RecordDuration observes a request duration in the bounded-bucket
+// kenri_http_request_duration_seconds histogram keyed by normalized method and route.
+func (m *Metrics) RecordDuration(method, route string, d time.Duration) {
+	if m == nil {
+		return
+	}
+	method = normalizeMethod(method)
+	if route == "" {
+		route = "unknown"
+	}
+	if d < 0 {
+		d = 0
+	}
+	secs := d.Seconds()
+	key := method + "|" + route
+
+	m.mu.Lock()
+	if m.durations == nil {
+		m.durations = make(map[string]*latencyHistogram)
+	}
+	h := m.durations[key]
+	if h == nil {
+		h = &latencyHistogram{
+			buckets: make([]uint64, len(requestDurationBuckets)),
+		}
+		m.durations[key] = h
+	}
+	h.count++
+	h.sum += secs
+	for i, bound := range requestDurationBuckets {
+		if secs <= bound {
+			h.buckets[i]++
+		}
+	}
 	m.mu.Unlock()
 }
 
@@ -126,6 +179,31 @@ func (m *Metrics) Render() string {
 			parts := strings.SplitN(k, "|", 3)
 			fmt.Fprintf(&b, "kenri_http_requests_by_route_total{method=%q,route=%q,status_class=%q} %d\n",
 				parts[0], parts[1], parts[2], m.byRoute[k])
+		}
+	}
+
+	durationKeys := make([]string, 0, len(m.durations))
+	for k := range m.durations {
+		durationKeys = append(durationKeys, k)
+	}
+	sort.Strings(durationKeys)
+	if len(durationKeys) > 0 {
+		b.WriteString("# HELP kenri_http_request_duration_seconds HTTP request duration in seconds by method and normalized route.\n")
+		b.WriteString("# TYPE kenri_http_request_duration_seconds histogram\n")
+		for _, k := range durationKeys {
+			parts := strings.SplitN(k, "|", 2)
+			h := m.durations[k]
+			for i, bound := range requestDurationBuckets {
+				le := strconv.FormatFloat(bound, 'f', -1, 64)
+				fmt.Fprintf(&b, "kenri_http_request_duration_seconds_bucket{method=%q,route=%q,le=%q} %d\n",
+					parts[0], parts[1], le, h.buckets[i])
+			}
+			fmt.Fprintf(&b, "kenri_http_request_duration_seconds_bucket{method=%q,route=%q,le=\"+Inf\"} %d\n",
+				parts[0], parts[1], h.count)
+			fmt.Fprintf(&b, "kenri_http_request_duration_seconds_sum{method=%q,route=%q} %s\n",
+				parts[0], parts[1], strconv.FormatFloat(h.sum, 'g', -1, 64))
+			fmt.Fprintf(&b, "kenri_http_request_duration_seconds_count{method=%q,route=%q} %d\n",
+				parts[0], parts[1], h.count)
 		}
 	}
 
@@ -329,13 +407,85 @@ func clientIP(remoteAddr string) string {
 	return host
 }
 
-// LogLine formats an allowlisted structured log entry with zero request-body PII (#64, #303).
+const (
+	requestIDHeader = "X-Request-Id"
+	maxRequestIDLen = 64
+)
+
+type requestIDContextKey struct{}
+
+var requestIDFallbackSeq atomic.Uint64
+
+// isValidRequestID reports whether raw is a non-empty bounded ASCII token
+// containing only safe identifier characters ([A-Za-z0-9._-]).
+func isValidRequestID(raw string) bool {
+	if len(raw) == 0 || len(raw) > maxRequestIDLen {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// ResolveRequestID returns raw if it is a valid bounded ASCII request ID,
+// otherwise generates a fresh 32-character hex request ID.
+func ResolveRequestID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if isValidRequestID(raw) {
+		return raw
+	}
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return hex.EncodeToString(buf[:])
+	}
+	seq := requestIDFallbackSeq.Add(1)
+	return fmt.Sprintf("req-%x-%x", time.Now().UnixNano(), seq)
+}
+
+func withRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDContextKey{}, id)
+}
+
+func requestIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(requestIDContextKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
+func requestIDFromRequest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if id := requestIDFromContext(r.Context()); id != "" {
+		return id
+	}
+	return ResolveRequestID(r.Header.Get(requestIDHeader))
+}
+
+// LogLine formats an allowlisted structured log entry with zero request-body PII (#64, #303, #433).
+// Optional trailing arguments are method (index 0) and requestID (index 1).
 func LogLine(route string, status int, latency time.Duration, method ...string) string {
 	m := "UNKNOWN"
 	if len(method) > 0 && method[0] != "" {
 		m = method[0]
 	}
-	return fmt.Sprintf("route=%s status=%d latency_ms=%d method=%s", route, status, latency.Milliseconds(), m)
+	base := fmt.Sprintf("route=%s status=%d latency_ms=%d method=%s", route, status, latency.Milliseconds(), m)
+	if len(method) > 1 && isValidRequestID(method[1]) {
+		return base + " request_id=" + method[1]
+	}
+	return base
 }
 
 // WrapWithMiddleware applies rate limiting, metrics,
@@ -363,12 +513,16 @@ func WrapWithMiddlewareOptions(
 	return http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
+			reqID := ResolveRequestID(r.Header.Get(requestIDHeader))
+			r = r.WithContext(withRequestID(r.Context(), reqID))
 
 			recorder := &statusRecorder{
 				ResponseWriter: w,
 				status:         http.StatusOK,
 			}
 
+			setSecurityHeaders(recorder)
+			recorder.Header().Set(requestIDHeader, reqID)
 			completed := false
 
 			if m != nil {
@@ -376,6 +530,7 @@ func WrapWithMiddlewareOptions(
 			}
 
 			defer func() {
+				elapsed := time.Since(start)
 				status := recorder.status
 
 				// A handler that aborted before committing
@@ -387,6 +542,7 @@ func WrapWithMiddlewareOptions(
 				route := logRoute(r)
 				if m != nil {
 					m.RecordRequest(r.Method, route, status)
+					m.RecordDuration(r.Method, route, elapsed)
 				}
 
 				if logWriter == nil {
@@ -396,8 +552,9 @@ func WrapWithMiddlewareOptions(
 				line := LogLine(
 					route,
 					status,
-					time.Since(start),
+					elapsed,
 					r.Method,
+					reqID,
 				)
 
 				if !completed {
@@ -545,4 +702,147 @@ func logRoute(r *http.Request) string {
 	default:
 		return "unknown"
 	}
+}
+
+// setSecurityHeaders applies baseline HTTP security headers across all responses
+// (JSON endpoints, /metrics, errors, and CORS preflights).
+func setSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Frame-Options", "DENY")
+}
+
+const corsExposeHeaders = "Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, X-Request-Id"
+
+// canonicalizeCORSOrigin validates and canonicalizes a single http/https origin
+// by lowercasing scheme/host and stripping scheme-default ports (:80, :443).
+func canonicalizeCORSOrigin(raw string) (string, error) {
+	origin := strings.TrimSpace(raw)
+	if origin == "*" {
+		return "", fmt.Errorf("wildcard CORS origin '*' is not allowed")
+	}
+	parsed, err := url.Parse(origin)
+	scheme := ""
+	if parsed != nil {
+		scheme = strings.ToLower(parsed.Scheme)
+	}
+	if err != nil || (scheme != "http" && scheme != "https") ||
+		parsed.Hostname() == "" || parsed.User != nil ||
+		parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", fmt.Errorf("invalid CORS origin %q: expected scheme://host[:port]", origin)
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	port := parsed.Port()
+	if port != "" && !((scheme == "http" && port == "80") || (scheme == "https" && port == "443")) {
+		host = host + ":" + port
+	}
+	return scheme + "://" + host, nil
+}
+
+// ParseCORSAllowedOrigins parses a comma-separated list of explicit http/https
+// origins from CORS_ALLOWED_ORIGINS. Wildcard "*" is always rejected.
+func ParseCORSAllowedOrigins(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	origins := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, part := range parts {
+		origin := strings.TrimSpace(part)
+		if origin == "" {
+			continue
+		}
+		normalized, err := canonicalizeCORSOrigin(origin)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := seen[normalized]; !exists {
+			seen[normalized] = struct{}{}
+			origins = append(origins, normalized)
+		}
+	}
+	return origins, nil
+}
+
+func buildCORSAllowlist(allowedOrigins []string) map[string]struct{} {
+	allow := make(map[string]struct{}, len(allowedOrigins))
+	for _, o := range allowedOrigins {
+		o = strings.TrimSpace(o)
+		if o == "" || o == "*" {
+			continue
+		}
+		if normalized, err := canonicalizeCORSOrigin(o); err == nil {
+			allow[normalized] = struct{}{}
+		}
+	}
+	return allow
+}
+
+// WithCORSHeaders applies baseline security headers and strict allowlisted CORS
+// response headers (including Access-Control-Expose-Headers for rate-limit
+// metadata). Keep this outermost so middleware-generated 429 and recovered 500
+// responses retain CORS and security headers for allowed browser callers.
+func WithCORSHeaders(next http.Handler, allowedOrigins []string) http.Handler {
+	allow := buildCORSAllowlist(allowedOrigins)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w)
+		if len(allow) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Add("Vary", "Origin")
+		if _, ok := allow[origin]; ok {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Expose-Headers", corsExposeHeaders)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// WithCORSPreflight handles CORS OPTIONS preflight requests against the strict
+// origin allowlist. Wrap this inside WrapWithMiddlewareOptions so preflights
+// remain rate-limited, counted in metrics, and logged.
+func WithCORSPreflight(next http.Handler, allowedOrigins []string) http.Handler {
+	allow := buildCORSAllowlist(allowedOrigins)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(allow) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		isPreflight := r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != ""
+		if !isPreflight {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if _, ok := allow[origin]; !ok {
+			writeError(w, http.StatusForbidden, "cors_origin_denied", "origin not allowed")
+			return
+		}
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Max-Age", "600")
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+// WithCORS enforces an opt-in strict origin allowlist (headers + preflight).
+// When allowedOrigins is empty, no Access-Control-Allow-Origin header is
+// emitted. Wildcard "*" is never accepted or emitted.
+func WithCORS(next http.Handler, allowedOrigins []string) http.Handler {
+	return WithCORSHeaders(WithCORSPreflight(next, allowedOrigins), allowedOrigins)
 }

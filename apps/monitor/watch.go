@@ -172,6 +172,10 @@ func DiffWatch(state *WatchState, observations []Observation, now time.Time) []W
 	return alerts
 }
 
+type robotsPreflighter interface {
+	CheckRobots(ctx context.Context, rawURL string) (bool, error)
+}
+
 // CheckURLs fetches digests with a bounded worker pool. Requests to the
 // same host are spaced by perHostDelay (politeness); different hosts run in
 // parallel. Results keep input order; duplicate URLs are fetched once.
@@ -228,6 +232,22 @@ func CheckURLs(ctx context.Context, fetcher DigestFetcher, urls []string, worker
 			for i := range jobs {
 				raw := unique[i]
 				obs := Observation{URL: raw, Status: "ok"}
+				if rp, ok := fetcher.(robotsPreflighter); ok {
+					// Resolve robots.txt before reserving a per-host page slot so
+					// workers waiting on a cold robots fetch do not consume their
+					// slots and burst page requests together once it completes.
+					allowed, err := rp.CheckRobots(ctx, raw)
+					if err != nil {
+						obs.Status = fmt.Errorf("robots check failed: %w", err).Error()
+						results[i] = obs
+						continue
+					}
+					if !allowed {
+						obs.Status = "disallowed by robots.txt"
+						results[i] = obs
+						continue
+					}
+				}
 				if err := waitTurn(raw); err != nil {
 					obs.Status = err.Error()
 					results[i] = obs
