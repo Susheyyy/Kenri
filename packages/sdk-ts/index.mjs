@@ -21,10 +21,20 @@ export class KenriWasmError extends Error {
 const RETRYABLE_STATUSES = new Set([429, 503]);
 
 function parseRetryAfterMs(header) {
-  if (!header) return null;
-  const seconds = Number(header.trim());
-  if (!Number.isFinite(seconds) || seconds < 0) return null;
-  return Math.min(seconds * 1000, 10000);
+  const value = header?.trim();
+  if (!value) return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) {
+    return seconds < 0 ? null : Math.min(seconds * 1000, 10000);
+  }
+
+  // HTTP dates are UTC, including the obsolete asctime form without a zone.
+  const asctime = /^[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/.test(value);
+  if (!asctime && !/^[A-Za-z]+, (?:\d{2} [A-Za-z]{3} \d{4}|\d{2}-[A-Za-z]{3}-\d{2}) \d{2}:\d{2}:\d{2} GMT$/i.test(value)) {
+    return null;
+  }
+  const retryAt = Date.parse(asctime ? value + ' GMT' : value);
+  return Number.isFinite(retryAt) ? Math.max(0, Math.min(retryAt - Date.now(), 10000)) : null;
 }
 
 function sleepWithSignal(ms, signal) {
@@ -193,6 +203,29 @@ export class KenriClient {
   }
 }
 
+function validateLocalInputs(rulepack, inputs) {
+  if (!rulepack || typeof rulepack !== 'object' || Array.isArray(rulepack)) {
+    throw new TypeError('rulepack must be a non-null object.');
+  }
+  if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) {
+    throw new TypeError('inputs must be a non-null object.');
+  }
+}
+
+function localOptions({ includeHints, provenances }) {
+  if (includeHints === undefined && provenances === undefined) return undefined;
+  return JSON.stringify({
+    include_hints: includeHints === undefined ? undefined : Boolean(includeHints),
+    provenances,
+  });
+}
+
+function parseWasmResult(raw) {
+  const data = JSON.parse(raw);
+  if (data?.error) throw new KenriWasmError(String(data.error));
+  return data;
+}
+
 export class KenriLocalClient {
   constructor(options = {}) {
     this._loadEngine =
@@ -201,6 +234,7 @@ export class KenriLocalClient {
       typeof options.evaluator === 'function' ? options.evaluator : null;
     this._screener =
       typeof options.screener === 'function' ? options.screener : null;
+    this._simulator = typeof options.simulator === 'function' ? options.simulator : null;
     this._hasCustomEngine =
       typeof options.evaluator === 'function' || typeof options.loadEngine === 'function';
     this._initPromise = null;
@@ -229,30 +263,37 @@ export class KenriLocalClient {
   }
 
   async evaluate(rulepack, inputs, asOf, options = {}) {
-    if (!rulepack || typeof rulepack !== 'object' || Array.isArray(rulepack)) {
-      throw new TypeError('rulepack must be a non-null object.');
-    }
-    if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) {
-      throw new TypeError('inputs must be a non-null object.');
-    }
+    validateLocalInputs(rulepack, inputs);
     if (typeof asOf !== 'string' || asOf.trim() === '') {
       throw new TypeError('asOf must be a non-empty ISO date string.');
     }
 
     const evaluator = await this._ensureEvaluator();
-    const wasmOpts =
-      options.includeHints !== undefined
-        ? JSON.stringify({ include_hints: Boolean(options.includeHints) })
-        : undefined;
+    const wasmOpts = localOptions(options);
     const raw =
       wasmOpts !== undefined
         ? evaluator(JSON.stringify(rulepack), JSON.stringify(inputs), asOf, wasmOpts)
         : evaluator(JSON.stringify(rulepack), JSON.stringify(inputs), asOf);
-    const decision = JSON.parse(raw);
-    if (decision && typeof decision === 'object' && 'error' in decision && decision.error) {
-      throw new KenriWasmError(String(decision.error));
+    return { data: parseWasmResult(raw) };
+  }
+
+  async simulate(rulepack, inputs, from, to, step = '') {
+    validateLocalInputs(rulepack, inputs);
+    if (typeof from !== 'string' || !from.trim() || typeof to !== 'string' || !to.trim()) {
+      throw new TypeError('from and to must be non-empty ISO date strings.');
     }
-    return { data: decision };
+    if (typeof step !== 'string') throw new TypeError('step must be a string.');
+
+    let simulator = this._simulator;
+    if (!simulator && !this._hasCustomEngine) {
+      await this._ensureEvaluator();
+      simulator = globalThis.kenriSimulate;
+    }
+    if (typeof simulator !== 'function') {
+      throw new KenriWasmError('kenriSimulate is unavailable. Load a compatible engine or provide a simulator.');
+    }
+    const raw = simulator(JSON.stringify(rulepack), JSON.stringify(inputs), from, to, step);
+    return { data: parseWasmResult(raw) };
   }
 
   async screen(rulepacks, inputs, asOf, options = {}) {
