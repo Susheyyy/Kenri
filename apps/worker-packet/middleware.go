@@ -1,18 +1,34 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"sync"
 	"time"
 )
 
-// accessLogLine formats one payload-free access log entry. It carries only the
-// method, an allowlisted route, the status and the latency: never the query
-// string, request body, headers or auth token.
-func accessLogLine(method, route string, status int, latency time.Duration) string {
-	return fmt.Sprintf("method=%s route=%s status=%d latency_ms=%d", method, route, status, latency.Milliseconds())
+const requestIDHeader = "X-Request-Id"
+
+var validRequestID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
+func requestID(r *http.Request) string {
+	if ids := r.Header.Values(requestIDHeader); len(ids) == 1 && validRequestID.MatchString(ids[0]) {
+		return ids[0]
+	}
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return "unavailable"
+	}
+	return hex.EncodeToString(id[:])
+}
+
+// accessLogLine includes only allowlisted fields and the sanitized request ID.
+func accessLogLine(method, route string, status int, latency time.Duration, id string) string {
+	return fmt.Sprintf("method=%s route=%s status=%d latency_ms=%d request_id=%s", method, route, status, latency.Milliseconds(), id)
 }
 
 // logRoute maps a request to a fixed route label so unknown paths (which may
@@ -44,17 +60,19 @@ func withRecoveryAndAccessLog(next http.Handler, metrics *WorkerMetrics, logWrit
 	var logMu sync.Mutex
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		id := requestID(r)
+		w.Header().Set(requestIDHeader, id)
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 
 		defer func() {
+			status := rec.status
+			if metrics != nil {
+				metrics.recordStatus(status)
+			}
 			if logWriter == nil {
 				return
 			}
-			status := rec.status
-			if !rec.wroteHeader {
-				status = 0
-			}
-			line := accessLogLine(logMethod(r), logRoute(r), status, time.Since(start))
+			line := accessLogLine(logMethod(r), logRoute(r), status, time.Since(start), id)
 			logMu.Lock()
 			defer logMu.Unlock()
 			_, _ = fmt.Fprintln(logWriter, line)
@@ -65,6 +83,9 @@ func withRecoveryAndAccessLog(next http.Handler, metrics *WorkerMetrics, logWrit
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				if recovered == http.ErrAbortHandler {
+					if !rec.wroteHeader {
+						rec.status = 0
+					}
 					panic(recovered)
 				}
 				if metrics != nil {
