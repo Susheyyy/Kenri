@@ -489,6 +489,13 @@ test('Retry-After handles HTTP dates, bounds, numeric seconds and invalid header
     ['Thu Jan  1 00:00:03 2026', 2750],
     ['Wed, 31 Dec 2025 23:59:59 GMT', 0],
     ['Thu, 01 Jan 2026 00:01:00 GMT', 10000],
+    ['Sun, 29 Feb 2026 00:00:03 GMT', 123],
+    ['Tue, 29 Feb 2028 00:00:03 GMT', 10000],
+    ['Sunday, 06-Nov-50 08:49:37 GMT', 10000],
+    ['Mon, 06 Nov 1950 08:49:37 GMT', 0],
+    ['Wednesday, 01-Jan-76 00:00:00 GMT', 10000],
+    ['Thursday, 01-Jan-76 00:00:01 GMT', 0],
+    ['Wed, 01 Jan 2076 00:00:01 GMT', 10000],
     ['1.5', 1500],
     ['-1', 123],
     ['invalid', 123],
@@ -525,24 +532,32 @@ test('local evaluation and both screening paths forward provenance with optional
   assert.equal(calls[5].length, 4);
 });
 
-test('simulate loads the default WASM engine locally and echoes the simulation result', async (t) => {
+test('simulate waits for cold engine initialization before reading the global simulator', async (t) => {
   const fetchMock = t.mock.method(globalThis, 'fetch', () => assert.fail('unexpected network call'));
   const from = '2026-01-01';
   const to = '2026-01-31';
   const result = { from, to, step: '1w', points: [{ as_of: from, outcome: 'eligible' }] };
   const simulator = t.mock.fn(() => JSON.stringify(result));
-  for (const [key, value] of Object.entries({ kenriEvaluate: () => '{}', kenriSimulate: simulator })) {
+  for (const key of ['kenriEvaluate', 'kenriSimulate']) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
     t.after(() => {
       if (previous) Object.defineProperty(globalThis, key, previous);
       else delete globalThis[key];
     });
-    globalThis[key] = value;
+    delete globalThis[key];
   }
   const client = new KenriLocalClient();
+  // Stub the default loader: constructor-injected engines deliberately ignore globals.
+  const load = t.mock.method(client, '_loadEngine', async () => {
+    await Promise.resolve();
+    globalThis.kenriSimulate = simulator;
+    globalThis.kenriEvaluate = () => '{}';
+    return globalThis.kenriEvaluate;
+  });
   const rp = { id: 'demo' };
   const inputs = { income: 42 };
   assert.deepEqual(await client.simulate(rp, inputs, from, to, '1w'), { data: result });
+  assert.equal(load.mock.callCount(), 1);
   assert.deepEqual(simulator.mock.calls[0].arguments, [JSON.stringify(rp), JSON.stringify(inputs), from, to, '1w']);
   const custom = new KenriLocalClient({ evaluator: () => '{}' });
   await assert.rejects(custom.simulate(rp, inputs, from, to), KenriWasmError);
