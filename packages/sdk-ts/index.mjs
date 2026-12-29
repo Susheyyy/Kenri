@@ -28,13 +28,45 @@ function parseRetryAfterMs(header) {
     return seconds < 0 ? null : Math.min(seconds * 1000, 10000);
   }
 
-  // HTTP dates are UTC, including the obsolete asctime form without a zone.
-  const asctime = /^[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/.test(value);
-  if (!asctime && !/^[A-Za-z]+, (?:\d{2} [A-Za-z]{3} \d{4}|\d{2}-[A-Za-z]{3}-\d{2}) \d{2}:\d{2}:\d{2} GMT$/i.test(value)) {
-    return null;
+  const now = Date.now();
+  const retryAt = parseHttpDate(value, now);
+  return retryAt === null ? null : Math.max(0, Math.min(retryAt - now, 10000));
+}
+
+const MONTHS = 'jan feb mar apr may jun jul aug sep oct nov dec'.split(' ');
+
+function parseHttpDate(value, now) {
+  // Normalize IMF-fixdate, RFC 850 and asctime to the same UTC fields.
+  const imf = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) ([a-z]{3}) (\d{4}) (\d{2}:\d{2}:\d{2}) GMT$/i.exec(value);
+  const obsolete = /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-([a-z]{3})-(\d{2}) (\d{2}:\d{2}:\d{2}) GMT$/i.exec(value);
+  let fields = imf || obsolete;
+  if (!fields) {
+    const match = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) ([a-z]{3}) ( [1-9]|\d{2}) (\d{2}:\d{2}:\d{2}) (\d{4})$/i.exec(value);
+    if (!match) return null;
+    const [, month, day, time, year] = match;
+    fields = [value, day, month, year, time];
   }
-  const retryAt = Date.parse(asctime ? value + ' GMT' : value);
-  return Number.isFinite(retryAt) ? Math.max(0, Math.min(retryAt - Date.now(), 10000)) : null;
+
+  const day = Number(fields[1]);
+  const month = MONTHS.indexOf(fields[2].toLowerCase());
+  let year = Number(fields[3]);
+  const [hour, minute, second] = fields[4].split(':').map(Number);
+  if (month < 0 || hour > 23 || minute > 59 || second > 59) return null;
+
+  const date = new Date(0);
+  date.setUTCHours(hour, minute, second);
+  if (obsolete) {
+    // RFC 9110: choose the latest matching year at most 50 years ahead.
+    const limit = new Date(now);
+    limit.setUTCFullYear(limit.getUTCFullYear() + 50);
+    year += Math.floor((limit.getUTCFullYear() - year) / 100) * 100;
+    date.setUTCFullYear(year, month, day);
+    if (date > limit) year -= 100;
+  }
+  date.setUTCFullYear(year, month, day);
+  // Date silently rolls impossible days into an adjacent month.
+  if (date.getUTCMonth() !== month || date.getUTCDate() !== day) return null;
+  return date.getTime();
 }
 
 function sleepWithSignal(ms, signal) {
